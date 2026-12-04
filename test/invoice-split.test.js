@@ -1,5 +1,6 @@
 // Split invoices (12/4/2026): pick loads on a project-week and put them on their own invoice, either as
-// a normal TMS invoice or recorded as already invoiced outside the TMS (for example DT1-4011).
+// a normal TMS invoice or recorded as already invoiced outside the TMS (for example DT1-4011,
+// or a DT1-YYYY-NNNN number that is unused and already below that year's next_seq).
 // Also proves the old behavior: with no split, a project-week still has exactly one invoice, and
 // existing invoices, load rows, and the official number counter are not changed by splitting.
 // Run: node test/invoice-split.test.js
@@ -93,18 +94,64 @@ function errCode(fn) {
     db.close();
   });
 
-  await check('external numbers: DT1-4011 is accepted as typed; TMS-style numbers, junk, and duplicates are refused', () => {
+  await check('external numbers: non-DT1 stay as typed; official DT1-YYYY-NNNN is canonicalized, not refused here', () => {
     const db = openTempDb();
     customerInvoice.ensureSchema(db);
     assert.strictEqual(invoiceSplit.normalizeExternalNumber('  DT1-4011 '), 'DT1-4011');
     assert.strictEqual(invoiceNumber.parseInvoiceNumber('DT1-4011'), null, 'DT1-4011 is not an official TMS number');
     assert.strictEqual(errCode(() => invoiceSplit.normalizeExternalNumber('')), 'number-required');
-    assert.strictEqual(errCode(() => invoiceSplit.normalizeExternalNumber('DT1-2026-4011')), 'number-official');
-    assert.strictEqual(errCode(() => invoiceSplit.normalizeExternalNumber('dt1 - 2026-4040')), 'number-official');
+    assert.strictEqual(invoiceSplit.normalizeExternalNumber('DT1-2026-4011'), 'DT1-2026-4011');
+    assert.strictEqual(invoiceSplit.normalizeExternalNumber('dt1 - 2026-4030'), 'DT1-2026-4030');
     assert.strictEqual(errCode(() => invoiceSplit.normalizeExternalNumber('<script>')), 'number-invalid');
     db.prepare("INSERT INTO project_invoices (customer_id, project_id, week_start, invoice_number) VALUES (1, 1, '2026-11-09', 'DT1-2026-4014')").run();
     assert.ok(invoiceSplit.numberInUse(db, 'dt1-2026-4014'));
     assert.ok(!invoiceSplit.numberInUse(db, 'DT1-4011'));
+    db.close();
+  });
+
+  await check('official-format external numbers: accepted below next_seq; refused at/above it, when a TMS invoice uses it, or when duplicated; non-DT1 unchanged; counter never moves', () => {
+    const db = openTempDb();
+    customerInvoice.ensureSchema(db);
+    invoiceSplit.ensureSchema(db);
+    const week = { start: '2026-11-23', end: '2026-11-29' };
+    const base = { customerId: 1, projectId: 1, week, allowedLoadIds: [1, 2, 3, 4], actorId: 4, actorName: 'Logan' };
+    const counterRows = () => db.prepare('SELECT year, next_seq FROM invoice_number_counters ORDER BY year').all();
+
+    // Remove the 2026 seed so we can prove a record below the implicit start does not write a counter row.
+    db.prepare('DELETE FROM invoice_number_counters').run();
+    assert.strictEqual(invoiceSplit.peekNextSeq(db, 2026), 4012);
+    const implicit = invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [1], number: 'DT1-2026-4011', amount: 10 }, base));
+    assert.strictEqual(implicit.invoice_number, 'DT1-2026-4011');
+    assert.strictEqual(implicit.invoice_seq, null);
+    assert.strictEqual(implicit.source, 'external');
+    assert.deepStrictEqual(counterRows(), [], 'recording an official-format external number must not create a counter row');
+
+    invoiceNumber.ensureCounterSchema(db);
+    db.prepare('UPDATE invoice_number_counters SET next_seq = 4032 WHERE year = 2026').run();
+    const counterBefore = JSON.stringify(counterRows());
+    assert.strictEqual(invoiceSplit.peekNextSeq(db, 2026), 4032);
+
+    const accepted = invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [2], number: 'dt1-2026-4030', amount: 3300.95 }, base));
+    assert.strictEqual(accepted.invoice_number, 'DT1-2026-4030');
+    assert.strictEqual(accepted.invoice_seq, null);
+    assert.strictEqual(Number(accepted.amount), 3300.95);
+    assert.strictEqual(JSON.stringify(counterRows()), counterBefore, 'accepted DT1 number below next_seq does not advance or consume the counter');
+
+    assert.strictEqual(errCode(() => invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [3], number: 'DT1-2026-4032', amount: 100 }, base))), 'number-official', 'rejected at next_seq');
+    assert.strictEqual(errCode(() => invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [3], number: 'DT1-2026-4040', amount: 100 }, base))), 'number-official', 'rejected above next_seq');
+
+    db.prepare("INSERT INTO project_invoices (customer_id, project_id, week_start, invoice_number) VALUES (1, 2, '2026-11-02', 'DT1-2026-4028')").run();
+    assert.strictEqual(errCode(() => invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [3], number: 'DT1-2026-4028', amount: 100 }, base))), 'number-in-use', 'rejected when a TMS invoice already uses it');
+    assert.strictEqual(errCode(() => invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [3], number: 'DT1-2026-4030', amount: 100 }, base))), 'number-in-use', 'rejected for a duplicate external record');
+
+    const other = invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [3], number: '  DT1-4011 ', amount: 2602.62 }, base));
+    assert.strictEqual(other.invoice_number, 'DT1-4011', 'non-DT1 numbers still stored as typed');
+    assert.strictEqual(JSON.stringify(counterRows()), counterBefore, 'non-DT1 records still leave the counter alone');
+
+    assert.strictEqual(errCode(() => invoiceSplit.createSplit(db, Object.assign({ source: 'external', loadIds: [4], number: 'DT1-2027-0001', amount: 100 }, base))), 'number-official');
+    assert.deepStrictEqual(counterRows().filter((row) => row.year === 2027), [], 'a refused future-year official number must not seed that year\'s counter');
+
+    assert.strictEqual(db.prepare('SELECT COUNT(*) AS n FROM split_invoices').get().n, 3, 'failed creates left nothing behind');
     db.close();
   });
 
@@ -219,7 +266,7 @@ function errCode(fn) {
       assert.strictEqual(rows('SELECT COUNT(*) AS n FROM split_invoices')[0].n, 0);
       assert.strictEqual(rows('SELECT COUNT(*) AS n FROM split_invoice_loads')[0].n, 0);
       const page = await aGet('/invoices?error=split-number-official');
-      assert.ok(page.body.includes('That looks like a TMS invoice number'));
+      assert.ok(page.body.includes('at or above the next number the TMS will issue'));
     });
 
     const counterBefore = rows('SELECT next_seq FROM invoice_number_counters WHERE year = 2026')[0].next_seq;
@@ -357,6 +404,86 @@ function errCode(fn) {
     });
   } finally {
     await h.stop(srv.child);
+  }
+
+  // Separate server: record DT1-2026-4030 on Synagro Richmond Plant Contractor, week Nov 23-29,
+  // the same way Logan will after the 2026 counter is at 4032, and prove the tracker shows it.
+  const adminPasswordB = 'Invoice-Split-Official-1';
+  const dataDirB = h.tempDataDir('dt1-invoice-split-official-');
+  const srvB = await h.startServer({ DATA_DIR: dataDirB, LOGAN_TMS_PASSWORD: adminPasswordB, LOGAN_API_TOKEN: '', SESSION_SECRET: 'invoice-split-official-test' });
+  try {
+    const adminB = await h.loginAdmin(srvB.port, adminPasswordB);
+    const idsB = await h.seedBasics(srvB.port, dataDirB, adminB, { customer: 'Synagro', project: 'Richmond Plant Contractor' });
+    const multiFormB = (fields) => Object.entries(fields).map(([k, v]) => (Array.isArray(v)
+      ? v.map((x) => `${encodeURIComponent(k)}=${encodeURIComponent(x)}`).join('&')
+      : `${encodeURIComponent(k)}=${encodeURIComponent(v == null ? '' : v)}`)).filter(Boolean).join('&');
+    const postB = (p, fields) => h.request(srvB.port, idsB.auth, { method: 'POST', path: p, body: multiFormB(fields) });
+    const getB = (p) => h.request(srvB.port, { Cookie: h.cookieHeader(adminB) }, { path: p });
+    const rowsB = (sql, params) => h.readRows(dataDirB, sql, params);
+
+    const loadRes = await postB('/loads', {
+      action: 'approve', load_date: '2026-11-23', ticket_number: '4030A', project_id: idsB.projectId,
+      driver_id: idsB.driverId, weight_quantity: '20', rate: '10', has_fuel_surcharge: '0'
+    });
+    assert.strictEqual(loadRes.status, 302, loadRes.body.slice(0, 200));
+    const loadId = rowsB('SELECT id FROM loads WHERE ticket_number = ?', ['4030A'])[0].id;
+    h.writeDb(dataDirB, (db) => {
+      db.prepare('UPDATE invoice_number_counters SET next_seq = 4032 WHERE year = 2026').run();
+    });
+    const key = { customer_id: idsB.customerId, project_id: idsB.projectId, week_start: '2026-11-23' };
+
+    await check('HTTP: official-format number at or above next_seq is refused; a used TMS number is refused', async () => {
+      const reserved = await postB('/invoices/split/external', Object.assign({
+        load_ids: [loadId], external_number: 'DT1-2026-4032', external_amount: '3300.95'
+      }, key));
+      assert.ok(String(reserved.headers.location).includes('error=split-number-official'));
+      const above = await postB('/invoices/split/external', Object.assign({
+        load_ids: [loadId], external_number: 'DT1-2026-4033', external_amount: '3300.95'
+      }, key));
+      assert.ok(String(above.headers.location).includes('error=split-number-official'));
+      h.writeDb(dataDirB, (db) => {
+        db.prepare("INSERT INTO project_invoices (customer_id, project_id, week_start, invoice_number) VALUES (?, ?, '2026-11-02', 'DT1-2026-4028')")
+          .run(idsB.customerId, idsB.projectId);
+      });
+      const used = await postB('/invoices/split/external', Object.assign({
+        load_ids: [loadId], external_number: 'DT1-2026-4028', external_amount: '1489.99'
+      }, key));
+      assert.ok(String(used.headers.location).includes('error=split-number-in-use'));
+      assert.strictEqual(rowsB('SELECT COUNT(*) AS n FROM split_invoices')[0].n, 0);
+      assert.strictEqual(rowsB('SELECT next_seq FROM invoice_number_counters WHERE year = 2026')[0].next_seq, 4032);
+    });
+
+    await check('HTTP: DT1-2026-4030 records on Richmond Plant Contractor Nov 23-29 and the tracker shows it as billed outside the TMS', async () => {
+      const res = await postB('/invoices/split/external', Object.assign({
+        load_ids: [loadId], external_number: 'dt1-2026-4030', external_amount: '3300.95',
+        external_note: 'submitted to PCG'
+      }, key));
+      assert.strictEqual(res.status, 302);
+      assert.ok(String(res.headers.location).includes('saved=split-external'));
+      const split = rowsB('SELECT * FROM split_invoices')[0];
+      assert.strictEqual(split.invoice_number, 'DT1-2026-4030');
+      assert.strictEqual(split.source, 'external');
+      assert.strictEqual(Number(split.amount), 3300.95);
+      assert.strictEqual(split.invoice_seq, null);
+      assert.strictEqual(rowsB('SELECT next_seq FROM invoice_number_counters WHERE year = 2026')[0].next_seq, 4032, 'counter not advanced');
+
+      const weekPage = await getB('/invoices');
+      assert.ok(weekPage.body.includes('Richmond Plant Contractor'));
+      assert.ok(weekPage.body.includes('November 23 - November 29'));
+      assert.ok(weekPage.body.includes('DT1-2026-4030'));
+      assert.ok(weekPage.body.includes('Split · billed outside TMS'));
+      assert.ok(weekPage.body.includes('$3,300.95'));
+
+      const tracker = await getB('/invoices?tab=tracker');
+      assert.ok(tracker.body.includes('Richmond Plant Contractor'));
+      assert.ok(tracker.body.includes('DT1-2026-4030'));
+      assert.ok(tracker.body.includes('(split, billed outside TMS)'));
+      assert.ok(tracker.body.includes('Invoiced'));
+      assert.ok(!tracker.body.includes('Not invoiced'), 'the Nov 23-29 tracker row is no longer Not invoiced');
+      assert.strictEqual(rowsB('SELECT COUNT(*) AS n FROM split_invoices')[0].n, 1);
+    });
+  } finally {
+    await h.stop(srvB.child);
   }
 
   console.log(`\n${results.length} invoice-split checks passed`);
