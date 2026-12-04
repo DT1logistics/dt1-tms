@@ -15,7 +15,7 @@
     'split-no-loads': 'Tick at least one load first.',
     'split-number-required': 'Enter the outside invoice number (for example DT1-4011).',
     'split-number-invalid': 'The invoice number can use letters, numbers, spaces and - _ . / # only.',
-    'split-number-official': 'That looks like a TMS invoice number (DT1-YYYY-NNNN). Use Generate for a TMS invoice, or enter the outside invoice number as it was billed.',
+    'split-number-official': 'That DT1-YYYY-NNNN number is at or above the next number the TMS will issue, so it cannot be recorded as an outside invoice. Use a number the TMS has already passed, or use Generate invoice for a new TMS invoice.',
     'split-number-in-use': 'That invoice number is already recorded in the TMS.',
     'split-bad-amount': 'Enter the amount billed as a number, e.g. 2602.62.',
     'split-bad-loads': 'Those loads are not all on this invoice. Reload the page and try again.',
@@ -214,10 +214,11 @@
             </div>
             <fieldset style="margin-top:10px;">
               <legend>Or: ticked loads were already invoiced outside the TMS</legend>
-              <label>Invoice # as billed <input type="text" name="external_number" maxlength="40" placeholder="DT1-4011"></label>
+              <p class="muted">A DT1-YYYY-NNNN number is allowed only if it is not already in the TMS and is below the next number the TMS will issue.</p>
+              <label>Invoice # as billed <input type="text" name="external_number" maxlength="40" placeholder="DT1-4011 or DT1-2026-4030"></label>
               <label>Amount billed <input data-money="1" type="number" step="0.01" min="0" inputmode="decimal" name="external_amount" placeholder="0.00"></label>
               <label>Note <input type="text" name="external_note" maxlength="500" placeholder="e.g. factored on PCG schedule #100"></label>
-              <button type="submit" formaction="/invoices/split/external" onclick="return confirm('Record the ticked loads as already invoiced outside the TMS? No TMS invoice number is used.');">Record as already invoiced</button>
+              <button type="submit" formaction="/invoices/split/external" onclick="return confirm('Record the ticked loads as already invoiced outside the TMS? This does not generate a new TMS invoice.');">Record as already invoiced</button>
             </fieldset>
           </details>
         </form>
