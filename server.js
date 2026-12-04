@@ -5426,7 +5426,7 @@ function ticketsForInvoice(invoice) {
   return out;
 }
 
-function invoicePdf(invoice, opts) {
+async function invoicePdf(invoice, opts) {
   const o = opts || {};
   const includeTickets = o.includeTickets !== false && o.includeTickets !== 0 && o.includeTickets !== '0';
   return customerInvoicePdf.buildCustomerInvoicePdf(invoice, {
@@ -5825,7 +5825,7 @@ function invoicePdfQuery(invoice, includeTickets) {
   return `/invoices/pdf?customer_id=${invoice.customerId}&project_id=${invoice.projectId}&week_start=${invoice.week.start}&tickets=${tickets}`;
 }
 
-app.get('/invoices/pdf', requireAuth, (req, res) => {
+app.get('/invoices/pdf', requireAuth, async (req, res) => {
   if (req.session.user.role !== 'admin') return res.status(404).send('Not found');
   const params = invoiceParams(req.query);
   if (!params) return res.status(404).send('Not found');
@@ -5835,7 +5835,13 @@ app.get('/invoices/pdf', requireAuth, (req, res) => {
   const filename = invoice.number
     ? customerInvoicePdf.invoiceFileName(invoice)
     : `DT1-${invoice.customerId}-${invoice.projectId}-${invoice.week.start.replace(/-/g, '')}.pdf`;
-  return sendPdf(res, filename, invoicePdf(invoice, { includeTickets }), req.query.inline === '1');
+  try {
+    const pdf = await invoicePdf(invoice, { includeTickets });
+    return sendPdf(res, filename, pdf, req.query.inline === '1');
+  } catch (err) {
+    console.error('Unable to generate invoice PDF:', err);
+    return res.status(500).send('Unable to generate invoice PDF');
+  }
 });
 
 app.post('/invoices/generate', requireAuth, (req, res) => {

@@ -163,7 +163,7 @@ function pdfText(buffer) {
     assert.strictEqual(totals.total, customerInvoice.roundMoney(sumHauling + sumFuel + sumSelf + sumTravel));
   });
 
-  await check('the official PDF layout has Logan\'s fields and never shows driver names, pay, or load numbers', () => {
+  await check('the official PDF layout has Logan\'s fields and never shows driver names, pay, or load numbers', async () => {
     const history = [{ id: 1, effective_date: '2026-11-02', central_atlantic_rate: 6.486 }];
     const load = {
       load_date: '2026-11-02', ticket_number: '272674', weight_quantity: 25.85, rate: 9.26,
@@ -188,7 +188,7 @@ function pdfText(buffer) {
         return t;
       })())
     };
-    const buf = customerInvoicePdf.buildCustomerInvoicePdf(invoice, {
+    const buf = await customerInvoicePdf.buildCustomerInvoicePdf(invoice, {
       settings: customerInvoice.defaultSettings(),
       includeTickets: false
     });
@@ -221,7 +221,7 @@ function pdfText(buffer) {
     assert.ok(!text.includes('99.99'), 'driver pay amount leaked');
   });
 
-  await check('ticket images are attached behind the invoice in line order', () => {
+  await check('ticket images are attached behind the invoice in line order', async () => {
     const lineA = Object.assign({ load_date: '2026-11-13', ticket_number: '273698', weight_quantity: 23.9, rate: 9.26 }, customerInvoice.invoiceLineAmounts({ load_date: '2026-11-13', weight_quantity: 23.9, rate: 9.26, destination: 'Gloucester' }, []));
     const lineB = Object.assign({ load_date: '2026-11-13', ticket_number: '273718', weight_quantity: 25.12, rate: 9.26 }, customerInvoice.invoiceLineAmounts({ load_date: '2026-11-13', weight_quantity: 25.12, rate: 9.26, destination: 'Gloucester' }, []));
     const totals = customerInvoice.emptyTotals();
@@ -231,7 +231,7 @@ function pdfText(buffer) {
       project_name: 'West Rock', loads: [lineA, lineB], totals: customerInvoice.finishTotals(totals),
       terms: 'Net 30'
     };
-    const withTickets = customerInvoicePdf.buildCustomerInvoicePdf(invoice, {
+    const withTickets = await customerInvoicePdf.buildCustomerInvoicePdf(invoice, {
       settings: customerInvoice.defaultSettings(),
       includeTickets: true,
       tickets: [
@@ -245,7 +245,7 @@ function pdfText(buffer) {
     const invoiceTitle = text.indexOf('Project: West Rock');
     assert.ok(invoiceTitle !== -1 && first !== -1 && second !== -1);
     assert.ok(invoiceTitle < first && first < second, 'tickets follow the invoice in line order');
-    const off = customerInvoicePdf.buildCustomerInvoicePdf(invoice, {
+    const off = await customerInvoicePdf.buildCustomerInvoicePdf(invoice, {
       settings: customerInvoice.defaultSettings(), includeTickets: false,
       tickets: [{ ticket_number: '273698', filename: 'a.jpg', buffer: TINY_JPEG }]
     });
