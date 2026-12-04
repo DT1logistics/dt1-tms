@@ -65,6 +65,7 @@ app.locals.money = (n) => (Number(n) || 0).toFixed(2);
 const moneyInput = require('./lib/money-input');
 const { SimplePdf } = require('./lib/simple-pdf');
 const customerInvoice = require('./lib/customer-invoice');
+const invoiceSplit = require('./lib/invoice-split');
 const customerInvoicePdf = require('./lib/customer-invoice-pdf');
 const formFlag = require('./lib/form-flag');
 app.locals.usd = moneyInput.usd;
@@ -5238,18 +5239,29 @@ function customerInvoiceWeeks(filter) {
   const billing = projectBillingMap();
   const loads = db.prepare(loadQuery + " WHERE l.status = 'approved' ORDER BY l.load_date, p.project_name, l.id").all().map(annotatePay);
   const invoices = new Map();
+  // Split invoices (12/4/2026): loads claimed by a live split invoice are grouped under that
+  // split instead of the project-week's main invoice. With no splits this changes nothing.
+  const claimed = invoiceSplit.claimedLoads(db);
+  const splitRows = new Map(invoiceSplit.activeSplits(db).map((row) => [row.id, row]));
   loads.forEach((load) => {
     const billedLoad = Object.assign({}, load, billing.get(load.project_id) || {});
-    const customerId = Number(billedLoad.project_customer_id) || 0;
-    const projectId = Number(billedLoad.project_id) || 0;
-    const week = weekBounds(billedLoad.load_date) || { start: '', end: '', range: 'Undated' };
+    const splitRow = splitRows.get(claimed.get(load.id)) || null;
+    const customerId = splitRow ? Number(splitRow.customer_id) : (Number(billedLoad.project_customer_id) || 0);
+    const projectId = splitRow ? Number(splitRow.project_id) : (Number(billedLoad.project_id) || 0);
+    const week = splitRow
+      ? (weekBounds(splitRow.week_start) || { start: splitRow.week_start, end: splitRow.week_end, range: 'Undated' })
+      : (weekBounds(billedLoad.load_date) || { start: '', end: '', range: 'Undated' });
+    if (f.splitId != null && Number(f.splitId) !== (splitRow ? splitRow.id : -1)) return;
     if (f.customerId != null && Number(f.customerId) !== customerId) return;
     if (f.projectId != null && Number(f.projectId) !== projectId) return;
     if (f.weekStart != null && String(f.weekStart) !== week.start) return;
-    const key = `${customerId}:${projectId}:${week.start}`;
+    const key = splitRow ? `split:${splitRow.id}` : `${customerId}:${projectId}:${week.start}`;
     if (!invoices.has(key)) {
       invoices.set(key, {
         key,
+        splitId: splitRow ? splitRow.id : null,
+        splitRow,
+        source: splitRow ? splitRow.source : 'main',
         customerId,
         projectId,
         customer_name: billedLoad.customer_name || 'No shipper',
@@ -5281,6 +5293,36 @@ function customerInvoiceWeeks(filter) {
   const received = db.prepare('SELECT * FROM invoice_tracker WHERE customer_id = ? AND project_id = ? AND week_start = ?');
   return Array.from(invoices.values()).map((invoice) => {
     finishInvoiceTotals(invoice.totals);
+    if (invoice.splitRow) {
+      const split = invoice.splitRow;
+      invoice.mark = {
+        invoiced_at: split.invoiced_at, invoiced_by_name: split.invoiced_by_name, invoiced_amount: split.amount,
+        paid_at: split.paid_at, paid_by_name: split.paid_by_name
+      };
+      invoice.legacyWeekMark = false;
+      invoice.status = customerInvoice.statusFromMark(invoice.mark);
+      invoice.external = split.source === 'external';
+      invoice.externalNote = split.external_note || '';
+      // External invoices keep the amount that was actually billed; only TMS splits flag a changed total.
+      invoice.changedSinceInvoiced = !invoice.external && split.amount != null
+        && roundMoney(split.amount) !== roundMoney(invoice.totals.total);
+      invoice.needsResending = !invoice.external && Number(split.needs_resending) === 1;
+      invoice.number = split.invoice_number;
+      invoice.invoiceDate = split.invoice_date || '';
+      invoice.includeTickets = Number(split.include_tickets) !== 0;
+      invoice.amountReceived = split.amount_received != null ? Number(split.amount_received) : null;
+      invoice.amountInvoicedRecorded = split.amount != null ? Number(split.amount) : null;
+      invoice.receivedBy = split.received_by_name || '';
+      invoice.receivedAt = split.received_at || '';
+      invoice.trackerInvoiceNumber = split.invoice_number;
+      invoice.projects = [{
+        projectId: invoice.projectId, display_name: invoice.display_name, project_name: invoice.project_name,
+        loads: invoice.loads, totals: invoice.totals, amountReceived: invoice.amountReceived,
+        amountInvoiced: invoice.amountInvoicedRecorded, receivedBy: invoice.receivedBy, receivedAt: invoice.receivedAt
+      }];
+      invoice.received = invoice.amountReceived || 0;
+      return invoice;
+    }
     const projectMark = invoice.week.start ? (projectMarks.get(invoice.customerId, invoice.projectId, invoice.week.start) || null) : null;
     const weekMark = invoice.week.start ? (weekMarks.get(invoice.customerId, invoice.week.start) || null) : null;
     invoice.mark = projectMark || weekMark || null;
@@ -5314,7 +5356,8 @@ function customerInvoiceWeeks(filter) {
     return invoice;
   }).sort((a, b) => (b.week.start || '').localeCompare(a.week.start || '')
     || a.customer_name.localeCompare(b.customer_name)
-    || a.project_name.localeCompare(b.project_name));
+    || a.project_name.localeCompare(b.project_name)
+    || (a.splitId || 0) - (b.splitId || 0));
 }
 
 const INVOICE_STATUS_LABELS = { open: 'Not invoiced', invoiced: 'Invoiced', paid: 'Paid' };
@@ -5479,6 +5522,7 @@ app.get('/settlements/pdf', requireAuth, (req, res) => {
 
 function markInvoicesNeedingResend(loads, week) {
   if (!week || !week.start || !Array.isArray(loads) || !loads.length) return;
+  invoiceSplit.flagNeedsResending(db, loads.map((load) => load.id));
   const seen = new Set();
   const findProjectMark = db.prepare('SELECT * FROM project_invoices WHERE customer_id = ? AND project_id = ? AND week_start = ?');
   const flagProject = db.prepare('UPDATE project_invoices SET needs_resending = 1 WHERE id = ?');
@@ -5791,6 +5835,12 @@ app.get('/invoices', requireAuth, (req, res) => {
   const tab = req.query.tab === 'tracker' ? 'tracker' : 'invoices';
   const statusFilter = ['open', 'invoiced', 'paid'].includes(req.query.status) ? req.query.status : '';
   let invoices = customerInvoiceWeeks();
+  const loadSplitCount = {};
+  invoices.forEach((invoice) => {
+    if (!invoice.splitId) return;
+    const key = `${invoice.customerId}:${invoice.projectId}:${invoice.week.start}`;
+    loadSplitCount[key] = (loadSplitCount[key] || 0) + 1;
+  });
   if (statusFilter) invoices = invoices.filter((invoice) => invoice.status === statusFilter);
   const fuelRates = validFuelRates();
   const latestFuel = fuelRates[0] || null;
@@ -5801,7 +5851,9 @@ app.get('/invoices', requireAuth, (req, res) => {
     invoices,
     surchargePercent: latestFuel ? latestFuel.surcharge_percent : 0,
     fuelRate: latestFuel,
-    saved: req.query.saved || ''
+    saved: req.query.saved || '',
+    error: req.query.error || '',
+    loadSplitCount
   });
 });
 
@@ -5814,10 +5866,17 @@ function invoiceParams(source) {
   return { customerId, projectId, week };
 }
 
+// The project-week's main invoice: every Approved load that is not on a split invoice.
 function findProjectInvoice(params) {
   return customerInvoiceWeeks({
     customerId: params.customerId, projectId: params.projectId, weekStart: params.week.start
-  })[0] || null;
+  }).find((invoice) => !invoice.splitId) || null;
+}
+
+function findSplitInvoice(splitId) {
+  const id = parseInt(splitId, 10);
+  if (!Number.isInteger(id) || id < 1) return null;
+  return customerInvoiceWeeks({ splitId: id })[0] || null;
 }
 
 function invoicePdfQuery(invoice, includeTickets) {
@@ -5827,9 +5886,16 @@ function invoicePdfQuery(invoice, includeTickets) {
 
 app.get('/invoices/pdf', requireAuth, async (req, res) => {
   if (req.session.user.role !== 'admin') return res.status(404).send('Not found');
-  const params = invoiceParams(req.query);
-  if (!params) return res.status(404).send('Not found');
-  const invoice = findProjectInvoice(params);
+  let invoice;
+  if (req.query.split_id != null) {
+    // A split invoice billed outside the TMS has no TMS PDF.
+    invoice = findSplitInvoice(req.query.split_id);
+    if (!invoice || invoice.external) return res.status(404).send('Not found');
+  } else {
+    const params = invoiceParams(req.query);
+    if (!params) return res.status(404).send('Not found');
+    invoice = findProjectInvoice(params);
+  }
   if (!invoice) return res.status(404).send('Not found');
   const includeTickets = req.query.tickets == null ? invoice.includeTickets : (req.query.tickets !== '0');
   const filename = invoice.number
@@ -5891,6 +5957,110 @@ app.post('/invoices/mark', requireAuth, (req, res) => {
     return res.redirect('/invoices');
   }
   res.redirect(`${back}saved=marked`);
+});
+
+// ---- Split invoices (12/4/2026) ----------------------------------------------------------------
+// Pick loads on a project-week and put them on their own invoice (TMS-generated, or recorded as
+// already invoiced outside the TMS). The remaining loads stay on the project-week's main invoice.
+function splitSelection(req) {
+  const params = invoiceParams(req.body);
+  if (!params) return { redirect: '/invoices' };
+  const main = findProjectInvoice(params);
+  if (!main) return { redirect: '/invoices' };
+  const back = (error) => `/invoices?error=${error}#invoice-${params.customerId}-${params.projectId}-${params.week.start}`;
+  if (main.status !== 'open') return { redirect: back('split-main-invoiced') };
+  const loadIds = invoiceSplit.parseLoadIds(req.body.load_ids);
+  if (!loadIds.length) return { redirect: back('split-no-loads') };
+  const picked = main.loads.filter((load) => loadIds.includes(load.id));
+  const totals = emptyInvoiceTotals();
+  picked.forEach((load) => addInvoiceLine(totals, load));
+  finishInvoiceTotals(totals);
+  return { params, main, loadIds, picked, total: totals.total, back };
+}
+
+const SPLIT_ERROR_CODES = ['number-required', 'number-invalid', 'number-official', 'number-in-use', 'no-loads', 'bad-loads', 'already-claimed', 'bad-amount'];
+
+app.post('/invoices/split/generate', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/settlements');
+  const sel = splitSelection(req);
+  if (sel.redirect) return res.redirect(sel.redirect);
+  const includeTickets = formFlag.isOn(req.body.include_tickets);
+  let split;
+  try {
+    split = invoiceSplit.createSplit(db, {
+      source: 'tms', customerId: sel.params.customerId, projectId: sel.params.projectId, week: sel.params.week,
+      loadIds: sel.loadIds, allowedLoadIds: sel.main.loads.map((load) => load.id), amount: sel.total,
+      includeTickets, actorId: req.session.user.id, actorName: actorName(req)
+    });
+  } catch (err) {
+    return res.redirect(sel.back(SPLIT_ERROR_CODES.includes(err.code) ? `split-${err.code}` : 'split-failed'));
+  }
+  logAudit(req, 'Invoice split generated', 'split_invoice', split.id,
+    `${sel.main.customer_name} · ${sel.main.project_name} · week of ${sel.params.week.range}: Generated invoice ${split.invoice_number} (${customerInvoice.formatUsd(sel.total)}) for ${sel.loadIds.length} selected load${sel.loadIds.length === 1 ? '' : 's'}`);
+  res.redirect(`/invoices/pdf?split_id=${split.id}&tickets=${includeTickets ? '1' : '0'}`);
+});
+
+app.post('/invoices/split/external', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/settlements');
+  const sel = splitSelection(req);
+  if (sel.redirect) return res.redirect(sel.redirect);
+  const amount = parseOptionalMoney(req.body.external_amount);
+  let split;
+  try {
+    split = invoiceSplit.createSplit(db, {
+      source: 'external', customerId: sel.params.customerId, projectId: sel.params.projectId, week: sel.params.week,
+      loadIds: sel.loadIds, allowedLoadIds: sel.main.loads.map((load) => load.id),
+      number: req.body.external_number, amount, note: req.body.external_note,
+      actorId: req.session.user.id, actorName: actorName(req)
+    });
+  } catch (err) {
+    return res.redirect(sel.back(SPLIT_ERROR_CODES.includes(err.code) ? `split-${err.code}` : 'split-failed'));
+  }
+  logAudit(req, 'Invoice recorded as billed outside the TMS', 'split_invoice', split.id,
+    `${sel.main.customer_name} · ${sel.main.project_name} · week of ${sel.params.week.range}: ${split.invoice_number} (${customerInvoice.formatUsd(split.amount)}) for ${sel.loadIds.length} load${sel.loadIds.length === 1 ? '' : 's'} (TMS-calculated ${customerInvoice.formatUsd(sel.total)})${split.external_note ? ` · ${split.external_note}` : ''}`);
+  res.redirect(`/invoices?saved=split-external#invoice-split-${split.id}`);
+});
+
+app.post('/invoices/split/regenerate', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/settlements');
+  const invoice = findSplitInvoice(req.body.split_id);
+  if (!invoice || invoice.external) return res.redirect('/invoices');
+  const includeTickets = formFlag.isOn(req.body.include_tickets);
+  invoiceSplit.regenerateSplit(db, invoice.splitId, { amount: invoice.totals.total, includeTickets });
+  logAudit(req, 'Invoice split generated', 'split_invoice', invoice.splitId,
+    `${invoice.customer_name} · ${invoice.project_name} · week of ${invoice.week.range}: Regenerated invoice ${invoice.number} (${customerInvoice.formatUsd(invoice.totals.total)})`);
+  res.redirect(`/invoices/pdf?split_id=${invoice.splitId}&tickets=${includeTickets ? '1' : '0'}`);
+});
+
+app.post('/invoices/split/mark', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/settlements');
+  const invoice = findSplitInvoice(req.body.split_id);
+  const mark = String(req.body.mark || '');
+  if (!invoice || !['paid', 'unpaid', 'release'].includes(mark)) return res.redirect('/invoices');
+  const back = `/invoices${req.body.return_tab === 'tracker' ? '?tab=tracker&' : '?'}`;
+  try {
+    const result = invoiceSplit.applySplitMark(db, {
+      splitId: invoice.splitId, mark, actorId: req.session.user.id, actorName: actorName(req)
+    });
+    logAudit(req, mark === 'release' ? 'Invoice split released' : 'Invoice status', 'split_invoice', invoice.splitId,
+      `${invoice.customer_name} · ${invoice.project_name} · week of ${invoice.week.range}: ${invoice.number} ${result.detail}`);
+  } catch (err) {
+    return res.redirect(`/invoices?error=${err.code === 'paid' ? 'split-paid' : 'split-failed'}`);
+  }
+  res.redirect(mark === 'release' ? '/invoices?saved=split-released' : `${back}saved=marked`);
+});
+
+app.post('/invoices/split/received', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/settlements');
+  const invoice = findSplitInvoice(req.body.split_id);
+  if (!invoice) return res.redirect('/invoices?tab=tracker');
+  const raw = String(req.body.amount_received == null ? '' : req.body.amount_received).trim();
+  const amount = raw === '' ? null : parseOptionalMoney(raw);
+  if (raw !== '' && (amount == null || amount < 0)) return res.redirect('/invoices?tab=tracker&saved=bad-amount');
+  invoiceSplit.setReceived(db, { splitId: invoice.splitId, amount, actorName: actorName(req) });
+  logAudit(req, 'Invoice amount received', 'split_invoice', invoice.splitId,
+    `${invoice.number} · ${invoice.project_name} · week of ${invoice.week.range}: ${amount == null ? 'cleared' : moneyInput.usd(amount)}`);
+  res.redirect('/invoices?tab=tracker&saved=received');
 });
 
 app.post('/invoices/received', requireAuth, (req, res) => {
