@@ -10,7 +10,7 @@ const Database = require('better-sqlite3');
 const fuelCalc = require('./lib/fuel-surcharge');
 const loadDate = require('./lib/load-date');
 const loadNumber = require('./lib/load-number');
-const { loadStatusLabel, loadStatusClass, loadStatusLabelCounts, WEEK_SUMMARY_LABELS, canApproveForSettlement, isRejectedDraft } = require('./lib/load-status');
+const { loadStatusLabel, loadStatusClass, loadStatusLabelCounts, WEEK_SUMMARY_LABELS, canApproveForSettlement, isRejectedDraft, isAcceptedAsIs } = require('./lib/load-status');
 const loadReview = require('./lib/load-review');
 const loganWebhook = require('./lib/logan-webhook');
 const quoWebhook = require('./lib/quo-webhook');
@@ -371,6 +371,7 @@ app.locals.loadStatusLabel = loadStatusLabel;
 app.locals.loadStatusClass = loadStatusClass;
 app.locals.canApproveForSettlement = canApproveForSettlement;
 app.locals.isRejectedDraft = isRejectedDraft;
+app.locals.isAcceptedAsIs = isAcceptedAsIs;
 app.locals.weekSummaryLabels = WEEK_SUMMARY_LABELS;
 app.locals.loadOriginLabel = loadOriginLabel;
 app.locals.reviewStatusLabel = loadReview.reviewStatusLabel;
@@ -1647,7 +1648,8 @@ function collectAlerts(user) {
     const name = `Load #${load.id} (${who})`;
     const note = String(load.review_notes || load.missing_info_note || '').trim();
     const flagged = load.review_status === 'flagged_missing_info' || String(load.missing_info_note || '').trim();
-    if (user.role === 'admin' && flagged && load.status !== 'approved') {
+    const acceptedAsIs = isAcceptedAsIs(load);
+    if (user.role === 'admin' && flagged && !acceptedAsIs) {
       pushAlert(alerts, 'red', 'Load', name, `Missing info flag: ${note || 'Missing information'}`, href);
     }
     if (user.role === 'admin' && load.review_decision === 'rejected') {
@@ -1655,6 +1657,8 @@ function collectAlerts(user) {
       pushAlert(alerts, 'red', 'Load', name, why ? `Rejected: ${why}` : 'Rejected', href);
     }
     if (load.status === 'draft') return;
+    // Accepted as-is (Approved for Settlement, or Accept): no computed missing-info alerts.
+    if (acceptedAsIs) return;
     const hasFile = (docMap[load.id] || 0) > 0;
     if (user.role === 'admin' && load.status === 'submitted') {
       const gaps = submittedLoadGaps(load, hasFile);
@@ -1666,8 +1670,6 @@ function collectAlerts(user) {
       }
       return;
     }
-    // Approved loads were accepted as-is; missing ticket/rate alerts stay off them.
-    if (load.status === 'approved') return;
     const title = load.ticket_number || name;
     if (!hasFile && !load.ticket_number) {
       pushAlert(alerts, 'red', 'Load', title, 'Missing ticket number and ticket file', href);
@@ -3088,10 +3090,11 @@ function findLoadByKey(key) {
   return db.prepare(loadQuery + ' WHERE l.ticket_number = ? ORDER BY l.id DESC').get(text) || null;
 }
 
-// Approved loads (12/14/2026): approving a load accepts it as-is, whatever is missing.
+// Approved for Settlement (12/14/2026): approving a load accepts it as-is, whatever is missing.
 // Clear the stored review flag (review_status) and its reasons. Only the review columns
-// change; no other load data is touched. Existing approved rows are not rewritten at
-// startup; see scripts/clear-flags-on-approved.sql for the one-time cleanup.
+// change; no other load data is touched. Accept (review_decision 'accepted') clears the
+// same columns in decideLoadReview. Existing rows are not rewritten at startup;
+// see scripts/clear-flags-on-approved.sql for the one-time cleanup.
 function clearReviewFlagOnApproval(loadId) {
   return db.prepare(`
     UPDATE loads
@@ -3105,9 +3108,10 @@ function applyLoadReview(loadId, input) {
   const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(loadId);
   if (!load) return { error: 'Not found', code: 404 };
   if (!loadReview.REVIEW_STATUSES.includes(input.status)) return { error: 'Invalid review_status', code: 400 };
-  // Approved loads are accepted as-is: they cannot be flagged again.
-  if (load.status === 'approved' && (input.status === 'needs_review' || input.status === 'flagged_missing_info')) {
-    return { error: 'This load is approved; approved loads are not flagged for review', code: 409, approved: true };
+  // Accepted as-is: Approved for Settlement, or Accept. Those loads cannot be flagged again.
+  // Sent back, or otherwise no longer accepted and not approved, they can be flagged as normal.
+  if (isAcceptedAsIs(load) && (input.status === 'needs_review' || input.status === 'flagged_missing_info')) {
+    return { error: 'This load is accepted as-is and is not flagged for review', code: 409, approved: true };
   }
   const notes = input.notes == null ? null : (String(input.notes).trim().slice(0, 4000) || null);
   const missing = input.status === 'flagged_missing_info' ? (notes || 'Missing information') : null;
@@ -3145,6 +3149,15 @@ function decideLoadReview(loadId, input) {
           review_decision_by_name = ?, review_decision_at = CURRENT_TIMESTAMP
       WHERE id = ?
     `).run(decision, reason || null, input.actorId || null, input.actorName, load.id);
+    // Accept means Kammy takes the load as-is. Clear the stored flag and its reasons.
+    // Status is unchanged here; Approved for Settlement still clears through clearReviewFlagOnApproval.
+    if (decision === 'accepted') {
+      db.prepare(`
+        UPDATE loads
+        SET review_status = 'cleared', review_notes = NULL, missing_info_note = NULL
+        WHERE id = ?
+      `).run(load.id);
+    }
     if (decision === 'rejected' && !sendBack) {
       db.prepare(`
         UPDATE loads
