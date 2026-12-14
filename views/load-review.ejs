@@ -52,13 +52,13 @@
 <% if (saved === 'locked') { %><div class="reject-note">This load's weekly settlement is finalized, so the load is locked: no edits, no reject, no delete.</div><% } %>
 <% if (saved === 'delete-blocked') { %><div class="reject-note">This load is Approved for Settlement, so it cannot be deleted. Reject it back to Draft or edit it instead.</div><% } %>
 <% if (saved === 'need-reason') { %><div class="reject-note">A reason is required to reject a load.</div><% } %>
-<% if (user.role === 'admin' && load.review_status === 'flagged_missing_info') { %>
+<% if (user.role === 'admin' && load.review_status === 'flagged_missing_info' && load.status !== 'approved') { %>
   <div class="reject-note">
     <strong>Flagged — missing info</strong>
     <% if (load.review_set_by_name) { %> by <%= load.review_set_by_name %><% if (load.review_set_at) { %> on <%= auditStamp(load.review_set_at) %><% } %><% } %>
     <div><%= load.review_notes || load.missing_info_note || 'Missing information' %></div>
   </div>
-<% } else if (user.role === 'admin' && load.review_status && load.review_status !== 'none') { %>
+<% } else if (user.role === 'admin' && load.review_status && load.review_status !== 'none' && load.status !== 'approved') { %>
   <p>
     <span class="status <%= reviewStatusClass(load.review_status) %>"><%= reviewStatusLabel(load.review_status) %></span>
     <% if (load.review_set_by_name) { %><span class="muted">Set by <%= load.review_set_by_name %><% if (load.review_set_at) { %> on <%= auditStamp(load.review_set_at) %><% } %></span><% } %>
@@ -338,7 +338,11 @@
     <h2>Logan review</h2>
     <p class="muted">Logan flags a load when information is missing. An admin can edit the notes or clear the flag. Contractors do not see this.</p>
     <p>
+      <% if (load.status === 'approved' && (load.review_status === 'needs_review' || load.review_status === 'flagged_missing_info')) { %>
+      <span class="muted">Approved loads are accepted as-is and are not flagged for review.</span>
+      <% } else { %>
       <span class="status <%= reviewStatusClass(load.review_status) %>"><%= reviewStatusLabel(load.review_status) %></span>
+      <% } %>
       <% if (load.review_set_by_name) { %>
         <span class="muted">Set by <%= load.review_set_by_name %><% if (load.review_set_at) { %> on <%= auditStamp(load.review_set_at) %><% } %></span>
       <% } %>

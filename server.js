@@ -1647,7 +1647,7 @@ function collectAlerts(user) {
     const name = `Load #${load.id} (${who})`;
     const note = String(load.review_notes || load.missing_info_note || '').trim();
     const flagged = load.review_status === 'flagged_missing_info' || String(load.missing_info_note || '').trim();
-    if (user.role === 'admin' && flagged) {
+    if (user.role === 'admin' && flagged && load.status !== 'approved') {
       pushAlert(alerts, 'red', 'Load', name, `Missing info flag: ${note || 'Missing information'}`, href);
     }
     if (user.role === 'admin' && load.review_decision === 'rejected') {
@@ -1666,6 +1666,8 @@ function collectAlerts(user) {
       }
       return;
     }
+    // Approved loads were accepted as-is; missing ticket/rate alerts stay off them.
+    if (load.status === 'approved') return;
     const title = load.ticket_number || name;
     if (!hasFile && !load.ticket_number) {
       pushAlert(alerts, 'red', 'Load', title, 'Missing ticket number and ticket file', href);
@@ -2350,7 +2352,10 @@ app.post('/loads/:id/approve', requireAuth, (req, res) => {
         rejection_reason = NULL, rejected_by = NULL, rejected_by_name = NULL, rejected_at = NULL
     WHERE id = ? AND status IN ('submitted', 'draft') AND IFNULL(settlement_status, '') != 'approved'
   `).run(req.session.user.id, actorName(req), req.params.id);
-  if (result.changes) logAudit(req, 'Approved', 'load', req.params.id, loadStatusLabel('approved', null));
+  if (result.changes) {
+    clearReviewFlagOnApproval(req.params.id);
+    logAudit(req, 'Approved', 'load', req.params.id, loadStatusLabel('approved', null));
+  }
   res.redirect(`/loads/${req.params.id}${result.changes ? '?saved=approved' : ''}`);
 });
 
@@ -2996,6 +3001,7 @@ function stampLoadApproval(loadId, req, entry) {
     SET approved_by = ?, approved_by_name = ?, approved_at = CURRENT_TIMESTAMP, rejection_reason = NULL
     WHERE id = ?
   `).run(req.session.user.id, actorName(req), loadId);
+  clearReviewFlagOnApproval(loadId);
 }
 
 function publicBaseUrl() {
@@ -3082,10 +3088,27 @@ function findLoadByKey(key) {
   return db.prepare(loadQuery + ' WHERE l.ticket_number = ? ORDER BY l.id DESC').get(text) || null;
 }
 
+// Approved loads (12/14/2026): approving a load accepts it as-is, whatever is missing.
+// Clear the stored review flag (review_status) and its reasons. Only the review columns
+// change; no other load data is touched. Existing approved rows are not rewritten at
+// startup; see scripts/clear-flags-on-approved.sql for the one-time cleanup.
+function clearReviewFlagOnApproval(loadId) {
+  return db.prepare(`
+    UPDATE loads
+    SET review_status = 'cleared', review_notes = NULL, missing_info_note = NULL
+    WHERE id = ? AND status = 'approved'
+      AND (IFNULL(review_status, '') != 'cleared' OR review_notes IS NOT NULL OR missing_info_note IS NOT NULL)
+  `).run(loadId);
+}
+
 function applyLoadReview(loadId, input) {
   const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(loadId);
   if (!load) return { error: 'Not found', code: 404 };
   if (!loadReview.REVIEW_STATUSES.includes(input.status)) return { error: 'Invalid review_status', code: 400 };
+  // Approved loads are accepted as-is: they cannot be flagged again.
+  if (load.status === 'approved' && (input.status === 'needs_review' || input.status === 'flagged_missing_info')) {
+    return { error: 'This load is approved; approved loads are not flagged for review', code: 409, approved: true };
+  }
   const notes = input.notes == null ? null : (String(input.notes).trim().slice(0, 4000) || null);
   const missing = input.status === 'flagged_missing_info' ? (notes || 'Missing information') : null;
   db.prepare(`
@@ -3294,6 +3317,8 @@ app.post('/loads/:id', requireAuth, upload.array('tickets', 10), async (req, res
     return res.redirect(isAdmin ? `/loads/${existing.id}?saved=locked` : `/loads/${existing.id}`);
   }
   stampLoadApproval(existing.id, req, entry);
+  // An admin edit that leaves the load Approved for Settlement keeps its review flag cleared.
+  if (isAdmin && entry.status === 'approved') clearReviewFlagOnApproval(existing.id);
   if (entry.status === 'draft') clearStaleAcceptedReview(existing.id);
   if (entry.status === 'submitted' || entry.status === 'approved') clearRejectedReviewOnResubmit(existing.id);
   // Standing rule: ticket files are not removed once a load is Approved for Settlement.
