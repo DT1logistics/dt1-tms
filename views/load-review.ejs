@@ -355,7 +355,7 @@
 
   <form class="card" method="POST" action="/loads/<%= load.id %>/review-decision">
     <h2>Accept or reject</h2>
-    <p class="muted">Only an admin can accept or reject a load. Logan can flag a load and cannot make this decision. Rejecting a Submitted or Approved load sends it back to the contractor as Draft, and the contractor sees the reason.</p>
+    <p class="muted">Only an admin can reject a load. Logan can flag a load and can never reject; he can accept or approve through the API only when LOGAN_API_CAN_APPROVE=1 is set. Rejecting a Submitted or Approved load sends it back to the contractor as Draft, and the contractor sees the reason.</p>
     <% if (load.review_decision === 'rejected') { %>
       <p>Current decision: <strong>Rejected</strong><% if (load.review_decision_by_name) { %> by <%= load.review_decision_by_name %><% if (load.review_decision_at) { %> on <%= auditStamp(load.review_decision_at) %><% } %><% } %></p>
     <% } else if (load.review_decision === 'accepted') { %>
