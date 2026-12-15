@@ -48,7 +48,7 @@ When a load is created in the app or through the API below, and both `LOGAN_WEBH
 
 The webhook key is sent as a Bearer token, which is what a Cursor/Grok Bot routine expects (`Authorization: Bearer <LOGAN_WEBHOOK_KEY>`). The POST runs in the background with a short timeout and two retries. A webhook failure is logged (the key is not logged) and does not fail load creation. If either env var is unset, nothing is sent.
 
-Review status on a load is `none`, `needs_review`, `flagged_missing_info`, or `cleared`, with notes, who set it, and when. New loads start as `needs_review`. Admins see a flag on the load list and the load page, and can filter with `/loads?review=flagged`. An admin can edit the notes or clear the flag. Only an admin can accept a load or reject it with a reason; that decision is stored with who/when and written to the audit log. Logan's API token cannot accept or reject.
+Review status on a load is `none`, `needs_review`, `flagged_missing_info`, or `cleared`, with notes, who set it, and when. New loads start as `needs_review`. Admins see a flag on the load list and the load page, and can filter with `/loads?review=flagged`. An admin can edit the notes or clear the flag. Only an admin can reject a load with a reason; that decision is stored with who/when and written to the audit log. Logan's API token can never reject. Accepting a load and Approve for Settlement are admin actions that Logan's API token can also perform only when `LOGAN_API_CAN_APPROVE=1` is set (see Bot API); both are then recorded as `Logan (API)`.
 
 ### Bot API
 
@@ -60,7 +60,9 @@ Review status on a load is `none`, `needs_review`, `flagged_missing_info`, or `c
 | GET | `/api/logan/loads?flagged=1&limit=50` | Recent loads; `flagged=1` (or `review=flagged`) keeps flagged loads |
 | GET | `/api/logan/drivers` | Driver id, name, email, and status, for assignment |
 | POST | `/api/logan/loads` | Create a load. Same checks as the admin form: a driver is required, and a project is required unless `action` is `draft` |
-| POST or PATCH | `/api/logan/loads/:id/review` | Set `review_status` and notes. Cannot accept or reject |
+| POST or PATCH | `/api/logan/loads/:id/review` | Set `review_status` and notes. Cannot accept or reject, and cannot approve (`action`, `decision`, `review_decision`, or `review_status` of accept, approve, or reject returns 403) |
+| POST | `/api/logan/loads/:id/accept` | Same as the admin Accept load button. **Only when `LOGAN_API_CAN_APPROVE=1`**, otherwise 403. Submitted loads only. No body needed |
+| POST | `/api/logan/loads/:id/approve-settlement` | Same as the admin Approve for Settlement button. **Only when `LOGAN_API_CAN_APPROVE=1`**, otherwise 403. No body needed |
 | GET | `/api/logan/fuel-rate` | Current weekly diesel rate (latest effective date) and computed FSC % |
 | POST | `/api/logan/fuel-rate` | Save the weekly Central Atlantic diesel rate and effective date |
 
@@ -91,9 +93,23 @@ curl -s -H "Authorization: Bearer $LOGAN_API_TOKEN" \
 
 Fuel surcharge on a load is computed at display and invoice time from the weekly rate whose effective date is on or before the Load Date. It is not stored as a frozen amount on the load. Posting a rate therefore changes the computed FSC for matching loads the same way the admin form does; the `loads` table is not updated.
 
-Reject and accept stay on the admin load page (`POST /loads/:id/review-decision`). The API returns 403 for reject, accept, approve, delete, user, password, and equipment changes.
+Reject stays on the admin load page (`POST /loads/:id/review-decision`). The API returns 403 for reject, delete, user, password, and equipment changes.
 
-On Render, set `LOGAN_WEBHOOK_URL`, `LOGAN_WEBHOOK_KEY`, and `LOGAN_API_TOKEN` in the service dashboard. They are listed in `render.yaml` with `sync: false`, so a Blueprint sync does not fill them in and preview environments do not receive them.
+**Accept and Approve for Settlement over the API (`LOGAN_API_CAN_APPROVE`).** These two routes are off by default. They work only when the environment variable `LOGAN_API_CAN_APPROVE` is exactly `1` (it is read on every request; unset, `0`, `true`, or anything else leaves them off and they return 403 `Forbidden`). Nothing else about the token changes.
+
+- `POST /api/logan/loads/:id/accept` runs the same code as the admin Accept load button (`decideLoadReview` with decision `accepted`): the load's review decision becomes accepted, the review flag is set to `cleared` and its notes and missing-info reasons are removed (the 12/14 clear-on-accept rule), and an `Accepted load` audit row is written. The status stays Submitted (the UI label is "Approved"). The API is narrower than the admin page, which shows Accept on every load: only a Submitted load that is not already accepted, not rejected, and not Approved for Settlement or Settled can be accepted. Anything else returns 409 with the reason; an unknown id returns 404.
+- `POST /api/logan/loads/:id/approve-settlement` runs the same function as the admin `POST /loads/:id/approve` route (`approveLoadForSettlement` in `server.js`), so it has the same preconditions (`canApproveForSettlement`: Submitted or accepted, not already approved, not settled, not rejected), the same UPDATE, the same review-flag clear, and the same `Approved` audit row. A load that is not eligible returns 409 with the reason; an unknown id returns 404.
+- Both record the actor `Logan (API)` (audit `actor_name`, `review_decision_by_name`, and `approved_by_name`).
+- Unchanged: `/api/logan/loads/:id/approve` (the old path) still returns 403 and is **not** an alias for approve-settlement. `/reject`, `/delete`, `DELETE /loads/:id`, users, passwords, equipment, and the `forbiddenReviewChange` check on `/review` and `POST /loads` are all still denied. Any method other than POST on `/accept` and `/approve-settlement` is 403.
+
+```bash
+curl -s -X POST -H "Authorization: Bearer $LOGAN_API_TOKEN" \
+  https://dt1-tms.onrender.com/api/logan/loads/234/accept
+curl -s -X POST -H "Authorization: Bearer $LOGAN_API_TOKEN" \
+  https://dt1-tms.onrender.com/api/logan/loads/234/approve-settlement
+```
+
+On Render, set `LOGAN_WEBHOOK_URL`, `LOGAN_WEBHOOK_KEY`, and `LOGAN_API_TOKEN` in the service dashboard. To let Logan accept and approve loads through the API, also set `LOGAN_API_CAN_APPROVE` to `1` there (a plain value, not a secret; it is not in `render.yaml`, so it is off until set, and removing it turns the two routes back off). They are listed in `render.yaml` with `sync: false`, so a Blueprint sync does not fill them in and preview environments do not receive them.
 
 ## Quo inbound texts
 

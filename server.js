@@ -2341,24 +2341,42 @@ app.get('/loads', requireAuth, (req, res) => {
   });
 });
 
-app.post('/loads/:id/approve', requireAuth, (req, res) => {
-  if (req.session.user.role !== 'admin') return res.redirect('/loads');
-  const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(req.params.id);
-  if (!load) return res.redirect('/loads');
+// Approve for Settlement. Shared by the admin route below and the Logan API
+// (POST /api/logan/loads/:id/approve-settlement, only when LOGAN_API_CAN_APPROVE=1) so both use
+// the same preconditions, the same UPDATE, the PR #80 review-flag clear, and the same audit row.
+// actor is { id, name }; approved_by_name and the audit row carry actor.name.
+function approveLoadForSettlement(loadId, actor) {
+  const load = db.prepare('SELECT * FROM loads WHERE id = ?').get(loadId);
+  if (!load) return { error: 'Not found', code: 404, notFound: true };
   if (!canApproveForSettlement(load)) {
-    return res.redirect(`/loads/${req.params.id}`);
+    return {
+      error: 'This load cannot be approved for settlement (status: ' + loadStatusLabel(load.status, load.settlement_status, load) + ')',
+      code: 409,
+      blocked: true,
+      load
+    };
   }
+  const actorId = actor.id || null;
+  const auditReq = { session: { user: { id: actorId, name: actor.name, role: 'admin' } } };
   const result = db.prepare(`
     UPDATE loads
     SET status = 'approved', approved_by = ?, approved_by_name = ?, approved_at = CURRENT_TIMESTAMP,
         rejection_reason = NULL, rejected_by = NULL, rejected_by_name = NULL, rejected_at = NULL
     WHERE id = ? AND status IN ('submitted', 'draft') AND IFNULL(settlement_status, '') != 'approved'
-  `).run(req.session.user.id, actorName(req), req.params.id);
-  if (result.changes) {
-    clearReviewFlagOnApproval(req.params.id);
-    logAudit(req, 'Approved', 'load', req.params.id, loadStatusLabel('approved', null));
+  `).run(actorId, actor.name, load.id);
+  if (!result.changes) {
+    return { error: 'The load changed and could not be approved for settlement', code: 409, blocked: true, load };
   }
-  res.redirect(`/loads/${req.params.id}${result.changes ? '?saved=approved' : ''}`);
+  clearReviewFlagOnApproval(load.id);
+  logAudit(auditReq, 'Approved', 'load', load.id, loadStatusLabel('approved', null));
+  return { changed: true, load: db.prepare('SELECT * FROM loads WHERE id = ?').get(load.id) };
+}
+
+app.post('/loads/:id/approve', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/loads');
+  const result = approveLoadForSettlement(req.params.id, { id: req.session.user.id, name: actorName(req) });
+  if (result.notFound) return res.redirect('/loads');
+  res.redirect(`/loads/${req.params.id}${result.changed ? '?saved=approved' : ''}`);
 });
 
 app.post('/loads/:id/reject', requireAuth, (req, res) => {
@@ -6380,6 +6398,8 @@ loganApi.mountLoganApi(app, {
   resolveLoadEntry,
   insertNewLoad,
   applyLoadReview,
+  decideLoadReview,
+  approveLoadForSettlement,
   logAudit,
   recordDetentionAudit
 });
