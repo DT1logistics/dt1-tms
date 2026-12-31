@@ -13,6 +13,13 @@
     <% } else if (user.role === 'admin' && load.review_decision === 'accepted') { %>
       <span class="status cleared">Accepted</span>
     <% } %>
+    <% if (user.role === 'admin' && load.customerPayment) { %>
+      <% if (load.customerPayment.paid) { %>
+        <span class="status customer-paid">Customer paid</span>
+      <% } else { %>
+        <span class="status customer-unpaid">Customer unpaid</span>
+      <% } %>
+    <% } %>
   </div>
   <% if (load.status === 'approved' && load.settlement_status !== 'approved' && load.load_date) { %>
     <div class="muted"><%= settlementWeekLabel(load.load_date) %></div>

@@ -52,6 +52,21 @@
 <% if (saved === 'locked') { %><div class="reject-note">This load's weekly settlement is finalized, so the load is locked: no edits, no reject, no delete.</div><% } %>
 <% if (saved === 'delete-blocked') { %><div class="reject-note">This load is Approved for Settlement, so it cannot be deleted. Reject it back to Draft or edit it instead.</div><% } %>
 <% if (saved === 'need-reason') { %><div class="reject-note">A reason is required to reject a load.</div><% } %>
+<% if (saved === 'customer-paid') { %><div class="all-clear">Customer payment recorded. This is not contractor settlement.</div><% } %>
+<% if (saved === 'customer-payment-corrected') { %><div class="all-clear">Customer payment corrected.</div><% } %>
+<% if (saved === 'customer-payment-undone') { %><div class="all-clear">Customer payment undone.</div><% } %>
+<%
+  const customerPayErrors = {
+    'bad-date': 'Enter the date paid as a calendar date.',
+    'bad-amount': 'Enter the amount received as a number, e.g. 230.00.',
+    'on-invoice': 'This load is on an issued invoice. Mark that invoice paid instead.',
+    'ineligible': 'This load cannot be marked customer-paid.',
+    'conflict': 'This load already has a different customer payment.',
+    'not-paid': 'This load has no per-load customer payment to undo.',
+    'customer-payment': 'That customer payment did not save.'
+  };
+%>
+<% if (typeof error !== 'undefined' && customerPayErrors[error]) { %><div class="error"><%= customerPayErrors[error] %></div><% } %>
 <% if (user.role === 'admin' && load.review_status === 'flagged_missing_info' && !isAcceptedAsIs(load)) { %>
   <div class="reject-note">
     <strong>Flagged — missing info</strong>
@@ -163,6 +178,41 @@
 </div>
 
 <% const lockedLoad = settlementFinalized(load); %>
+<% if (user.role === 'admin' && typeof customerPayment !== 'undefined' && customerPayment) { %>
+  <div class="card" id="customer-payment">
+    <h2>Customer payment</h2>
+    <p class="muted">This is money received from the customer. It is separate from contractor settlement and does not change load status, contractor pay, or settlements.</p>
+    <% if (customerPayment.paid && customerPayment.source === 'invoice') { %>
+      <p><span class="status customer-paid">Customer paid</span> via invoice<% if (customerPayment.invoice_number) { %> <%= customerPayment.invoice_number %><% } %><% if (customerPayment.paid_on) { %> on <%= customerPayment.paid_on %><% } %><% if (customerPayment.amount_received != null) { %> · <%= usd(customerPayment.amount_received) %><% } %>.</p>
+      <p class="muted">Payment for invoiced loads is recorded on the <a href="/invoices">Invoices</a> page so it is not counted twice.</p>
+    <% } else if (customerPayment.invoice_issued) { %>
+      <p><span class="status customer-unpaid">Customer unpaid</span> — this load is on issued invoice<% if (customerPayment.invoice_number) { %> <%= customerPayment.invoice_number %><% } %>. Mark that invoice paid on the <a href="/invoices">Invoices</a> page.</p>
+    <% } else if (customerPayment.paid && customerPayment.source === 'load') { %>
+      <p><span class="status customer-paid">Customer paid</span> on this load: <%= usd(customerPayment.amount_received) %> on <%= customerPayment.paid_on %><% if (customerPayment.recorded_by_name) { %>, recorded by <%= customerPayment.recorded_by_name %><% } %>.</p>
+      <form method="POST" action="/loads/<%= load.id %>/customer-payment" class="form-narrow">
+        <label>Date paid</label>
+        <input type="date" name="paid_on" required value="<%= customerPayment.paid_on || '' %>">
+        <label>Amount received</label>
+        <input data-money="1" type="number" step="0.01" min="0" inputmode="decimal" name="amount_received" required value="<%= customerPayment.amount_received != null ? Number(customerPayment.amount_received).toFixed(2) : '' %>">
+        <button type="submit">Correct customer payment</button>
+      </form>
+      <form method="POST" action="/loads/<%= load.id %>/customer-payment/undo" onsubmit="return confirm('Undo this customer payment? The load will show as customer unpaid.');">
+        <button type="submit" class="btn-draft">Undo customer payment</button>
+      </form>
+    <% } else if (customerPayment.can_record_on_load) { %>
+      <p><span class="status customer-unpaid">Customer unpaid</span></p>
+      <form method="POST" action="/loads/<%= load.id %>/customer-payment" class="form-narrow">
+        <label>Date paid</label>
+        <input type="date" name="paid_on" required>
+        <label>Amount received</label>
+        <input data-money="1" type="number" step="0.01" min="0" inputmode="decimal" name="amount_received" required placeholder="0.00">
+        <button type="submit" class="approve">Record customer payment</button>
+      </form>
+    <% } else { %>
+      <p><span class="status customer-unpaid">Customer unpaid</span><% if (customerPayment.block_reason) { %> — <%= customerPayment.block_reason %><% } %></p>
+    <% } %>
+  </div>
+<% } %>
 <% if (user.role === 'admin' && lockedLoad) { %>
   <div class="card load-locked">
     <h2>Locked</h2>

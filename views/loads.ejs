@@ -10,6 +10,14 @@
     <a href="/loads?review=flagged" class="<%= onFlagged ? 'filter-on' : '' %>">Flagged</a>
     <a href="/loads?view=approved" class="<%= onApproved ? 'filter-on' : '' %>">Approved for Settlement / Settled (<%= typeof approvedCount !== 'undefined' ? approvedCount : 0 %>)</a>
   </p>
+  <% const paidFilter = typeof customerPaidFilter !== 'undefined' ? customerPaidFilter : ''; %>
+  <% const paidBase = onFlagged ? '/loads?review=flagged' : (onApproved ? '/loads?view=approved' : '/loads'); %>
+  <% const paidJoin = paidBase.indexOf('?') >= 0 ? '&' : '?'; %>
+  <p class="load-filters">
+    <a href="<%= paidBase %>" class="<%= paidFilter ? '' : 'filter-on' %>">All customer payments</a>
+    <a href="<%= paidBase + paidJoin %>customer_paid=1" class="<%= paidFilter === '1' ? 'filter-on' : '' %>">Customer paid</a>
+    <a href="<%= paidBase + paidJoin %>customer_paid=0" class="<%= paidFilter === '0' ? 'filter-on' : '' %>">Customer unpaid</a>
+  </p>
   <% if (onApproved) { %>
     <p class="muted">These loads left the main Loads screen when they were Approved for Settlement. They are worked from <a href="/settlements">Settlements</a> and <a href="/invoices">Invoices</a>. Nothing was deleted.</p>
   <% } else { %>
@@ -20,6 +28,7 @@
   <% if (user.role === 'admin') { %>
     <% if (typeof reviewFilter !== 'undefined' && reviewFilter) { %><input type="hidden" name="review" value="<%= reviewFilter %>"><% } %>
     <% if (typeof approvedView !== 'undefined' && approvedView) { %><input type="hidden" name="view" value="approved"><% } %>
+    <% if (typeof customerPaidFilter !== 'undefined' && customerPaidFilter) { %><input type="hidden" name="customer_paid" value="<%= customerPaidFilter %>"><% } %>
   <% } %>
   <label for="load-number-q">Search by load number</label>
   <input type="search" id="load-number-q" name="q" value="<%= qValue %>" placeholder="2026-0001" autocomplete="off">
@@ -50,6 +59,7 @@
           <th>Contractor</th>
           <th>Project</th>
           <th>Status</th>
+          <th>Customer paid</th>
         </tr>
       </thead>
       <tbody>
@@ -61,6 +71,15 @@
             <td><%= load.driver_name || 'Unassigned' %></td>
             <td><%= load.project_display || '—' %></td>
             <td><span class="status <%= loadStatusClass(load.status, load.settlement_status, load) %>"><%= loadStatusLabel(load.status, load.settlement_status, load) %></span></td>
+            <td>
+              <% const pay = load.customerPayment || {}; %>
+              <% if (pay.paid) { %>
+                <span class="status customer-paid">Customer paid</span>
+                <% if (pay.source === 'invoice' && pay.invoice_number) { %><div class="muted">via <%= pay.invoice_number %></div><% } else if (pay.source === 'invoice') { %><div class="muted">via invoice</div><% } else { %><div class="muted">on this load</div><% } %>
+              <% } else { %>
+                <span class="status customer-unpaid">Customer unpaid</span>
+              <% } %>
+            </td>
           </tr>
         <% }) %>
       </tbody>

@@ -57,12 +57,14 @@ Review status on a load is `none`, `needs_review`, `flagged_missing_info`, or `c
 | Method | Path | Purpose |
 | --- | --- | --- |
 | GET | `/api/logan/loads/:idOrNumber` | One load by id, official load number (for example `2026-0001`), or ticket number |
-| GET | `/api/logan/loads?flagged=1&limit=50` | Recent loads; `flagged=1` (or `review=flagged`) keeps flagged loads |
+| GET | `/api/logan/loads?flagged=1&limit=50` | Recent loads; `flagged=1` (or `review=flagged`) keeps flagged loads. `limit` max 100, `offset` pages past that cap. `customer_paid=0` or `unpaid=1` lists customer-unpaid loads; `customer_paid=1` lists paid ones |
 | GET | `/api/logan/drivers` | Driver id, name, email, and status, for assignment |
 | POST | `/api/logan/loads` | Create a load. Same checks as the admin form: a driver is required, and a project is required unless `action` is `draft` |
 | POST or PATCH | `/api/logan/loads/:id/review` | Set `review_status` and notes. Cannot accept or reject, and cannot approve (`action`, `decision`, `review_decision`, or `review_status` of accept, approve, or reject returns 403) |
 | POST | `/api/logan/loads/:id/accept` | Same as the admin Accept load button. **Only when `LOGAN_API_CAN_APPROVE=1`**, otherwise 403. Submitted loads only. No body needed |
 | POST | `/api/logan/loads/:id/approve-settlement` | Same as the admin Approve for Settlement button. **Only when `LOGAN_API_CAN_APPROVE=1`**, otherwise 403. No body needed |
+| POST | `/api/logan/loads/:id/customer-payment` | Record a per-load customer payment. **Only when `LOGAN_API_CAN_MARK_PAID=1`**, otherwise 403. Body: `paid_on` (`YYYY-MM-DD`) and `amount_received`. Refuses loads that are on an issued invoice |
+| POST | `/api/logan/invoices/mark-paid` | Mark an already issued invoice paid. **Only when `LOGAN_API_CAN_MARK_PAID=1`**, otherwise 403. Identify it by `invoice_number`, `split_id`, or `customer_id`+`project_id`+`week_start`. Cannot create an invoice or assign a number |
 | GET | `/api/logan/fuel-rate` | Current weekly diesel rate (latest effective date) and computed FSC % |
 | POST | `/api/logan/fuel-rate` | Save the weekly Central Atlantic diesel rate and effective date |
 
@@ -110,6 +112,36 @@ curl -s -X POST -H "Authorization: Bearer $LOGAN_API_TOKEN" \
 ```
 
 On Render, set `LOGAN_WEBHOOK_URL`, `LOGAN_WEBHOOK_KEY`, and `LOGAN_API_TOKEN` in the service dashboard. To let Logan accept and approve loads through the API, also set `LOGAN_API_CAN_APPROVE` to `1` there (a plain value, not a secret; it is not in `render.yaml`, so it is off until set, and removing it turns the two routes back off). They are listed in `render.yaml` with `sync: false`, so a Blueprint sync does not fill them in and preview environments do not receive them.
+
+## Customer payment (12/30/2026)
+
+Customer payment is separate from contractor settlement. A load can be customer-paid in two ways, never both:
+
+- **Per-load payment** (`load_customer_payments`): used when the load is not on an issued TMS invoice. Uber Freight loads that never get a DT1 invoice are the usual case. Admins record, correct, and undo this on the load page. The Loads list shows Customer paid / Customer unpaid and can filter on it. Drivers never see this, in pages or in JSON.
+- **Invoice payment**: if the load is on an issued project-week invoice, split invoice, externally recorded invoice, or leftover customer-week mark, payment is recorded by marking that invoice paid. The existing Mark Paid buttons are unchanged.
+
+Recording a per-load payment does not change load status, contractor pay, or settlements, and it works on Approved for Settlement and Settled loads even when load editing is locked. Rejected loads and unsubmitted drafts cannot be marked paid. Submitted, accepted, approved, and settled loads can.
+
+If a load already has a per-load payment, Generate Invoice, Mark Invoiced, Mark Paid on a not-yet-invoiced week, and split/external invoice create are refused until an admin undoes the per-load payment. That keeps the same money from being counted twice. Nothing in this feature creates an invoice, marks a week invoiced, or assigns or consumes an invoice number. The new table is included in the SQLite backup. Deleting a draft or submitted load also deletes its per-load payment row. There is no backfill: deploying this marks nothing paid.
+
+Load JSON from the Logan API includes `customer_payment`: `paid`, `source` (`load` or `invoice`), `invoice_number`, `paid_on`, `amount_received`. `GET /api/logan/loads?customer_paid=0&limit=100&offset=0` pages unpaid loads past the old 100-row cap.
+
+**Customer-payment writes over the API (`LOGAN_API_CAN_MARK_PAID`).** Off unless the variable is exactly `1`, same pattern as `LOGAN_API_CAN_APPROVE`. Identical repeats are idempotent. A different existing payment returns 409. Undo is admin-UI only. The actor is `Logan (API)`.
+
+```bash
+curl -s -H "Authorization: Bearer $LOGAN_API_TOKEN" \
+  "https://dt1-tms.onrender.com/api/logan/loads?customer_paid=0&limit=100&offset=0"
+
+curl -s -X POST -H "Authorization: Bearer $LOGAN_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"paid_on":"2026-11-27","amount_received":230.00}' \
+  https://dt1-tms.onrender.com/api/logan/loads/101/customer-payment
+
+curl -s -X POST -H "Authorization: Bearer $LOGAN_API_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"invoice_number":"DT1-2026-4012","paid_on":"2026-11-27","amount_received":1350.00}' \
+  https://dt1-tms.onrender.com/api/logan/invoices/mark-paid
+```
 
 ## Quo inbound texts
 

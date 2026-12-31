@@ -66,6 +66,7 @@ const moneyInput = require('./lib/money-input');
 const { SimplePdf } = require('./lib/simple-pdf');
 const customerInvoice = require('./lib/customer-invoice');
 const invoiceSplit = require('./lib/invoice-split');
+const customerPayment = require('./lib/customer-payment');
 const customerInvoicePdf = require('./lib/customer-invoice-pdf');
 const formFlag = require('./lib/form-flag');
 app.locals.usd = moneyInput.usd;
@@ -985,6 +986,9 @@ function initDB() {
   // Item 12 (11/16/2026): official project-week invoices. New tables/columns only.
   // Existing invoice_weeks and invoice_tracker rows are kept; load rows are not changed.
   customerInvoice.ensureSchema(db);
+  // Customer payment on a load (12/30/2026): new table only. Existing loads, invoices,
+  // and the invoice-number counter are not changed, and nothing is marked paid.
+  customerPayment.ensureSchema(db);
   ensureColumn('documents', 'file_blob', 'BLOB');
   ensureColumn('communications_log', 'load_id', 'INTEGER');
   // Equipment Expenses / Maintenance Log (new table; existing equipment rows are untouched).
@@ -2326,7 +2330,12 @@ app.get('/loads', requireAuth, (req, res) => {
     where.push(search.sql.replace(/^ AND /, ''));
     params.push(...search.params);
   }
-  const loads = attachTickets(db.prepare(loadQuery + ' WHERE ' + where.join(' AND ') + loadDateOrderSql).all(...params)).map(annotatePay);
+  const customerPaidFilter = req.query.customer_paid === '1' || req.query.customer_paid === '0'
+    ? String(req.query.customer_paid) : '';
+  let loads = attachTickets(db.prepare(loadQuery + ' WHERE ' + where.join(' AND ') + loadDateOrderSql).all(...params)).map(annotatePay);
+  customerPayment.annotateLoads(db, loads);
+  if (customerPaidFilter === '1') loads = loads.filter((load) => load.customerPayment && load.customerPayment.paid);
+  if (customerPaidFilter === '0') loads = loads.filter((load) => load.customerPayment && !load.customerPayment.paid);
   const approvedCount = db.prepare("SELECT COUNT(*) AS n FROM loads WHERE status = 'approved'").get().n;
   res.render('loads', {
     user: req.session.user,
@@ -2337,6 +2346,7 @@ app.get('/loads', requireAuth, (req, res) => {
     reviewFilter,
     approvedView,
     approvedCount,
+    customerPaidFilter,
     q
   });
 });
@@ -2429,6 +2439,7 @@ app.post('/loads/:id/delete', requireAuth, (req, res) => {
   const erase = db.transaction(() => {
     logAudit(req, 'Deleted load (permanent)', 'load', load.id, summary);
     db.prepare('DELETE FROM documents WHERE load_id = ?').run(load.id);
+    customerPayment.deletePaymentForLoad(db, load.id);
     db.prepare('DELETE FROM loads WHERE id = ?').run(load.id);
   });
   erase();
@@ -2989,17 +3000,69 @@ app.get('/loads/:id', requireAuth, (req, res) => {
   const assignedLoadNotice = req.session.user.role === 'admin' ? assignmentNoticeForLoad(load) : null;
   const audit = loadAudit(load.id).filter((entry) => {
     if (req.session.user.role === 'admin') return true;
-    return !/shipper detention/i.test(`${entry.action || ''} ${entry.detail || ''}`);
+    const text = `${entry.action || ''} ${entry.detail || ''}`;
+    return !/shipper detention/i.test(text) && !/customer payment/i.test(text);
   });
+  const customerPay = req.session.user.role === 'admin' ? customerPayment.statusForLoad(db, load) : null;
   res.render('load-review', {
     user: req.session.user,
     load,
     tickets: ticketRows(load.id),
     audit,
     saved: req.query.saved || '',
+    error: req.query.error || '',
     assignedLoadNotice,
+    customerPayment: customerPay,
     ...form
   });
+});
+
+function customerPaymentActor(req) {
+  return { id: req.session.user.id, name: actorName(req) };
+}
+
+function loadForPayment(req) {
+  const load = db.prepare(loadQuery + ' WHERE l.id = ?').get(req.params.id);
+  return load || null;
+}
+
+app.post('/loads/:id/customer-payment', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/loads');
+  const load = loadForPayment(req);
+  if (!load) return res.redirect('/loads');
+  const actor = customerPaymentActor(req);
+  try {
+    const result = customerPayment.recordLoadPayment(db, {
+      load,
+      paidOn: req.body.paid_on,
+      amount: req.body.amount_received,
+      actorId: actor.id,
+      actorName: actor.name,
+      allowCorrect: true
+    });
+    if (result.idempotent) return res.redirect(`/loads/${load.id}?saved=customer-paid`);
+    const detail = result.corrected
+      ? `Customer payment corrected to ${customerInvoice.formatUsd(result.row.amount_received)} on ${result.row.paid_on} (was ${customerInvoice.formatUsd(result.previous.amount_received)} on ${result.previous.paid_on})`
+      : `Customer payment recorded: ${customerInvoice.formatUsd(result.row.amount_received)} on ${result.row.paid_on}`;
+    logAudit(req, result.corrected ? 'Corrected customer payment' : 'Recorded customer payment', 'load', load.id, detail);
+    return res.redirect(`/loads/${load.id}?saved=${result.corrected ? 'customer-payment-corrected' : 'customer-paid'}`);
+  } catch (err) {
+    return res.redirect(`/loads/${load.id}?error=${encodeURIComponent(err.code || 'customer-payment')}`);
+  }
+});
+
+app.post('/loads/:id/customer-payment/undo', requireAuth, (req, res) => {
+  if (req.session.user.role !== 'admin') return res.redirect('/loads');
+  const load = loadForPayment(req);
+  if (!load) return res.redirect('/loads');
+  try {
+    const previous = customerPayment.undoLoadPayment(db, load.id);
+    logAudit(req, 'Undid customer payment', 'load', load.id,
+      `Customer payment undone: ${customerInvoice.formatUsd(previous.amount_received)} on ${previous.paid_on}`);
+    return res.redirect(`/loads/${load.id}?saved=customer-payment-undone`);
+  } catch (err) {
+    return res.redirect(`/loads/${load.id}?error=${encodeURIComponent(err.code || 'customer-payment')}`);
+  }
 });
 
 function loadFormErrorView(req, existing) {
@@ -5972,6 +6035,8 @@ app.post('/invoices/generate', requireAuth, (req, res) => {
   if (!params) return res.redirect('/invoices');
   const invoice = findProjectInvoice(params);
   if (!invoice) return res.redirect('/invoices');
+  const paidBlock = customerPayment.invoicePaymentBlock(db, invoice.loads);
+  if (paidBlock) return res.redirect('/invoices?error=load-customer-paid');
   const includeTickets = formFlag.isOn(req.body.include_tickets);
   const result = customerInvoice.applyMark(db, {
     customerId: params.customerId,
@@ -5997,6 +6062,10 @@ app.post('/invoices/mark', requireAuth, (req, res) => {
   if (!invoice) return res.redirect('/invoices');
   const mark = String(req.body.mark || '');
   if (!['invoiced', 'paid', 'unpaid', 'open'].includes(mark)) return res.redirect('/invoices');
+  if ((mark === 'invoiced' || mark === 'paid') && !invoice.mark?.invoiced_at) {
+    const paidBlock = customerPayment.invoicePaymentBlock(db, invoice.loads);
+    if (paidBlock) return res.redirect('/invoices?error=load-customer-paid');
+  }
   try {
     const result = customerInvoice.applyMark(db, {
       customerId: params.customerId,
@@ -6040,6 +6109,8 @@ app.post('/invoices/split/generate', requireAuth, (req, res) => {
   if (req.session.user.role !== 'admin') return res.redirect('/settlements');
   const sel = splitSelection(req);
   if (sel.redirect) return res.redirect(sel.redirect);
+  const paidBlock = customerPayment.invoicePaymentBlock(db, sel.picked);
+  if (paidBlock) return res.redirect(sel.back('load-customer-paid'));
   const includeTickets = formFlag.isOn(req.body.include_tickets);
   let split;
   try {
@@ -6060,6 +6131,8 @@ app.post('/invoices/split/external', requireAuth, (req, res) => {
   if (req.session.user.role !== 'admin') return res.redirect('/settlements');
   const sel = splitSelection(req);
   if (sel.redirect) return res.redirect(sel.redirect);
+  const paidBlock = customerPayment.invoicePaymentBlock(db, sel.picked);
+  if (paidBlock) return res.redirect(sel.back('load-customer-paid'));
   const amount = parseOptionalMoney(req.body.external_amount);
   let split;
   try {
@@ -6401,7 +6474,8 @@ loganApi.mountLoganApi(app, {
   decideLoadReview,
   approveLoadForSettlement,
   logAudit,
-  recordDetentionAudit
+  recordDetentionAudit,
+  customerPayment
 });
 
 boot().catch((err) => {
