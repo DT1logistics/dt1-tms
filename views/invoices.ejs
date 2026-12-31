@@ -25,6 +25,7 @@
   };
 %>
 <% if (error && splitErrors[error]) { %><div class="error"><%= splitErrors[error] %></div><% } %>
+<% if (error === 'load-customer-paid') { %><div class="error">One or more loads on this invoice already have a per-load customer payment. Undo that payment on the load before issuing an invoice, so the payment is not counted twice.</div><% } %>
 <% if (saved === 'bad-amount') { %><div class="error">Enter the amount received as a number, e.g. 1250.00.</div><% } %>
 <% function invoiceKeys(invoice) { %>
     <input type="hidden" name="customer_id" value="<%= invoice.customerId %>">

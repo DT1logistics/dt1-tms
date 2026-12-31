@@ -30,6 +30,9 @@ services:
       # Bearer token for /api/logan (min 32 characters). Unset = those routes are 404.
       - key: LOGAN_API_TOKEN
         sync: false
+      # Opt-in: let the Logan API record customer payments. Off unless set to 1.
+      - key: LOGAN_API_CAN_MARK_PAID
+        sync: false
       # Quo (formerly OpenPhone) inbound text relay: POST /webhooks/quo/message-received
       # verifies the signature, then POSTs a short summary to Logan with
       # Authorization: Bearer <LOGAN_QUO_WEBHOOK_KEY>. Set these in the dashboard.

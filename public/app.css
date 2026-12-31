@@ -286,6 +286,8 @@ input[type="checkbox"] { width: auto; padding: 0; margin: 0; }
 .status.flagged, .status.rejected { background: #f8d7da; color: #721c24; }
 .status.needs-review { background: #fff3cd; color: #856404; }
 .status.cleared { background: #d4edda; color: #155724; }
+.status.customer-paid { background: #d4edda; color: #155724; }
+.status.customer-unpaid { background: #e2e3e5; color: #383d41; }
 .load-filters { display: flex; gap: 14px; margin: 12px 0; }
 .load-filters a { font-weight: 700; }
 .load-filters a.filter-on { text-decoration: underline; }
